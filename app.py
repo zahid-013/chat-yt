@@ -2,26 +2,14 @@ import os
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+import streamlit as st
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
 from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
-from pydantic import BaseModel
 
 from rag import create_index, get_chunks, retrieve
 
 load_dotenv()
-
-app = FastAPI()
-
-
-class BuildRequest(BaseModel):
-    video_url: str
-
-
-class ChatResponse(BaseModel):
-    response: str
-    context: str
 
 
 def _build_generator() -> Optional[ChatHuggingFace]:
@@ -37,6 +25,7 @@ def _build_generator() -> Optional[ChatHuggingFace]:
     )
     return ChatHuggingFace(llm=llm)
 
+
 generator = _build_generator()
 parser = StrOutputParser()
 prompt = PromptTemplate(
@@ -47,9 +36,6 @@ prompt = PromptTemplate(
     ),
     input_variables=["context", "question"],
 )
-
-chunks = []
-index = None
 
 
 def _generate_response(query: str, context: str) -> str:
@@ -62,32 +48,59 @@ def _generate_response(query: str, context: str) -> str:
     chain = prompt | generator | parser
     return chain.invoke({"context": context, "question": query})
 
-@app.get("/")
-def home():
-    return {
-        "message": "YT RAG Chatbot Running",
-        "status": "ready",
-        "index_built": index is not None,
-    }
+
+def _init_state() -> None:
+    if "chunks" not in st.session_state:
+        st.session_state.chunks = []
+    if "index" not in st.session_state:
+        st.session_state.index = None
+    if "active_video" not in st.session_state:
+        st.session_state.active_video = ""
 
 
-@app.post("/build")
-def build_index(body: BuildRequest):
-    global chunks, index
+def main() -> None:
+    st.set_page_config(page_title="YT RAG Chat", page_icon="YT", layout="centered")
+    st.title("YouTube RAG Chat")
+    st.caption("Build transcript index and ask questions from video context.")
 
-    try:
-        chunks = get_chunks(body.video_url)
-        index, _ = create_index(chunks)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _init_state()
 
-    return {"message": "Index created", "chunks": len(chunks)}
+    video_url = st.text_input("YouTube URL or video ID", value=st.session_state.active_video)
 
-@app.get("/chat")
-def chat(query: str) -> ChatResponse:
-    if index is None:
-        raise HTTPException(status_code=400, detail="Index not built. Call /build first.")
+    if st.button("Build Index", type="primary"):
+        if not video_url.strip():
+            st.error("Please enter a valid YouTube URL or video ID.")
+        else:
+            with st.spinner("Fetching transcript and building vector index..."):
+                try:
+                    chunks = get_chunks(video_url)
+                    index, _ = create_index(chunks)
+                    st.session_state.chunks = chunks
+                    st.session_state.index = index
+                    st.session_state.active_video = video_url.strip()
+                    st.success(f"Index created with {len(chunks)} chunks.")
+                except Exception as exc:
+                    st.error(str(exc))
 
-    context = retrieve(query, chunks, index)
-    response = _generate_response(query, context)
-    return ChatResponse(response=response, context=context)
+    query = st.text_input("Your question")
+    ask_clicked = st.button("Ask")
+
+    if ask_clicked:
+        if st.session_state.index is None:
+            st.warning("Build index first.")
+        elif not query.strip():
+            st.warning("Enter a question.")
+        else:
+            with st.spinner("Retrieving answer..."):
+                context = retrieve(query, st.session_state.chunks, st.session_state.index)
+                answer = _generate_response(query, context)
+
+            st.subheader("Answer")
+            st.write(answer)
+
+            with st.expander("Show Retrieved Context"):
+                st.write(context)
+
+
+if __name__ == "__main__":
+    main()
